@@ -66,8 +66,8 @@ public final class NetplayNetwork {
     }
     private static ResourceLocation id(String path){return ResourceLocation.fromNamespaceAndPath("piq_fc_arcade","netplay_"+path);}
     @SubscribeEvent public static void register(RegisterPayloadHandlersEvent event){
-        var registrar=event.registrar("netplay-6");
-        var measured=cn.piq.fcarcade.network.TrafficPayloadRegistrar.create(event,"netplay-6");
+        var registrar=event.registrar("netplay-7");
+        var measured=cn.piq.fcarcade.network.TrafficPayloadRegistrar.create(event,"netplay-7");
         measured.playToClient(State.TYPE,State.CODEC,(packet,ctx)->{Connection source=ctx.connection();ctx.enqueueWork(()->{var current=sink;if(source.isConnected()&&current!=null)current.state(source,packet);});});
         measured.playToClient(GunFrame.TYPE,GunFrame.CODEC,(packet,ctx)->{Connection source=ctx.connection();ctx.enqueueWork(()->{var current=sink;if(source.isConnected()&&current!=null)current.gun(source,packet);});});
         registrar.executesOn(HandlerThread.NETWORK).playBidirectional(Data.TYPE,Data.CODEC,(packet,ctx)->{

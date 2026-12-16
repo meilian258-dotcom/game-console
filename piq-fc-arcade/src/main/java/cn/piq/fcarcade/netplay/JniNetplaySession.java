@@ -18,11 +18,15 @@ import static cn.piq.fcarcade.netplay.JniNetplayCodec.*;
  * FC JNI rollback with digital pads or server-authorized Zapper input.
  * Native work, rollback and serialization have one owner.
  * The existing server relay, not a peer field, determines input lanes. No ROMs travel here.
- * A late join briefly pauses the room at a confirmed frame while transferring its seed.
+ * New peers replay confirmed history without stopping existing players. A predictive
+ * controller owns input only from its first unconfirmed frame, never from the seed.
  */
 public final class JniNetplaySession implements AutoCloseable {
     private static final int PREDICTION=12, RETAIN=16;
     private static final long TIMEOUT=TimeUnit.SECONDS.toNanos(30);
+    // > 30 s of input at the supported maximum 61 Hz. Keep inputs, not native snapshots.
+    private static final int JOIN_HISTORY=2048, JOIN_BATCH=16;
+    private final Input[] confirmedInputs=new Input[JOIN_HISTORY];
     private final NetplayProcess.Grant grant;
     private final Callable<byte[]> content;
     private final Consumer<NetplayChunk> sender;
@@ -47,10 +51,10 @@ public final class JniNetplaySession implements AutoCloseable {
     private final long replayEpoch=ReplayGuard.epoch();
     private volatile boolean discardSave;
     private volatile boolean activated;
-    private volatile int input;
+    private final PadSamples padSamples=new PadSamples();
     private volatile long delivered,replayed,confirmedVisible,rejectedPeers;
     private final NetplayPeerRejections peerRejections=new NetplayPeerRejections();
-    private volatile String failure,phase="准备 FC JNI Netplay",saveStatus="不保存进度";
+    private volatile String failure,phase="准备 JNI 联机内容",saveStatus="不保存进度";
     private volatile NetplayProcess.Persistence persistence;
     /** Trusted host adapter for a native-owned NVRAM file, separate from gameplay checkpoints. */
     public interface OperatingFiles {
@@ -68,9 +72,9 @@ public final class JniNetplaySession implements AutoCloseable {
     private volatile LibretroRuntime core;
     private RollbackTimeline<LibretroProcess.Output> timeline;
     private NetplaySaveState.Identity identity;
-    private long confirmed,lastHostNext,lastTraffic=System.nanoTime(),nextSave,lastSaved=-1;
+    private long confirmed,lastHostNext,lastTraffic,nextSave,lastSaved=-1;
     private int lastP1,lastP2;
-    private Peer joining,remote;
+    private Peer joining,pendingController,remote;
     private AssemblyState incomingSeed;
     private long nextPresent;
     private double audioNext,audioSource;
@@ -79,7 +83,9 @@ public final class JniNetplaySession implements AutoCloseable {
     private static final class Peer {
         final UUID ticket;final int port;
         long rx,tx,deadline=System.nanoTime()+TIMEOUT,lastPad=-1,lastDigest=-1,lastInput=System.nanoTime();
-        boolean hello,active;
+        boolean hello,active,seedSent;
+        long catchUp=-1,firstPad=-1;
+        Digest joinProof;
         byte[] seed;
         int seedOffset;
         long seedFrame,sendAt;
@@ -155,7 +161,32 @@ public final class JniNetplaySession implements AutoCloseable {
         if(started||closed)return;started=true;
         var thread=new Thread(this::run,"PIQ-FC-JNI-Netplay-owner");thread.setDaemon(true);thread.start();
     }
-    public void input(int value){input=!activated||gunMode||cabinet!=null||closing||closed||grant.port()<0?0:value&65535;}
+    /** Preserve short taps between frame samples. Never replay stale edges after a stall,
+     * or queue pre-join input while a controller is still restoring the host's history. */
+    static final class PadSamples {
+        private final ArrayDeque<Integer> edges=new ArrayDeque<>(4);
+        private int held;
+        private long lastSample;
+        private boolean sampling;
+        synchronized void offer(int mask,long now){
+            if(held==mask)return;
+            held=mask;
+            if(sampling&&now-lastSample<=200_000_000L){
+                if(edges.size()>=4)edges.clear();
+                edges.addLast(mask);
+            }
+        }
+        synchronized void clear(){edges.clear();held=0;sampling=false;}
+        synchronized int sample(long now){
+            if(!sampling||now-lastSample>200_000_000L)edges.clear();
+            sampling=true;lastSample=now;
+            return edges.isEmpty()?held:edges.removeFirst();
+        }
+    }
+    public void input(int value){
+        if(activated&&!gunMode&&cabinet==null&&!closing&&!closed&&grant.port()>=0)
+            padSamples.offer(value&65535,System.nanoTime());
+    }
     /** Called only by the existing authenticated server-input route, never by peer rollback packets. */
     public void authoritativeGun(long revision,long sequence,int buttons,int aim) {
         if(activated&&gunMode&&grant.host()&&!closing&&!closed)gunInputs.offer(revision,sequence,buttons,aim,System.nanoTime());
@@ -212,7 +243,7 @@ public final class JniNetplaySession implements AutoCloseable {
     @Override public synchronized void close() {
         if(!ReplayGuard.valid(replayEpoch))discardSave=true;
         if(closing||closed)return;
-        closing=true;input=0;gunInputs.close();
+        closing=true;padSamples.clear();gunInputs.close();
         if(!started){
             if(cabinet!=null)cabinet.close();
             try{if(persistence!=null)persistence.abort();if(operatingFiles!=null)operatingFiles.abort();terminated.complete(null);}
@@ -243,6 +274,7 @@ public final class JniNetplaySession implements AutoCloseable {
             byte[] saved=null;
             if(fileContent==null&&persistence!=null){saved=persistence.load(identity);if(saved!=null)NetplaySaveState.decode(saved,identity);if(!persistence.enabled())persistence=null;}
             if(closing||!ReplayGuard.valid(replayEpoch)){discardSave=true;return;}
+            phase="正在加载本机核心："+runningLabel();
             core=factory.get();LibretroProcess.Info info;
             if(operatingFiles!=null){
                 if(!(core instanceof LibretroJniRuntime runtime))throw new IOException("Operating files require JNI owner runtime");
@@ -253,6 +285,8 @@ public final class JniNetplaySession implements AutoCloseable {
             else if(generic!=null&&generic.jni().fullPath()){extras.put(generic.contentName(),rom);info=core.loadBundle(generic.contentName(),extras);}
             else info=core.load(rom);
             if(!ReplayGuard.valid(replayEpoch)){discardSave=true;return;}
+            if(closing)return;
+            phase="正在校验本机状态恢复："+runningLabel();
             // File selection and owner-thread staging may be separated in time. No save lease
             // is opened until the staged bytes have passed the captured SHA-256 checks.
             if(fileContent!=null&&persistence!=null){saved=persistence.load(identity);if(saved!=null)NetplaySaveState.decode(saved,identity);if(!persistence.enabled())persistence=null;}
@@ -268,11 +302,19 @@ public final class JniNetplaySession implements AutoCloseable {
             if(probe.length>RollbackTimeline.MAX_STATE||!Arrays.equals(probe,core.serialize()))throw new IOException("核心不能精确恢复，未开始 JNI Netplay");
             long frame=0;
             if(saved!=null){var parts=NetplaySaveState.decode(saved,identity);restore(parts);frame=parts.frame();}
+            if(closing||!ReplayGuard.valid(replayEpoch)){discardSave=true;return;}
             timeline=newTimeline(frame);confirmed=lastHostNext=frame;
             nextSave=System.nanoTime()+TimeUnit.SECONDS.toNanos(30);
             nextPresent=System.nanoTime();
             if(grant.host()){ready=true;phase=activated?runningLabel():"JNI 已准备就绪，等待开局授权";}
-            else{remote=new Peer(grant.ticket(),grant.port());peers.put(remote.ticket,remote);control(remote,NetplayChunk.OPEN);phase="等待 JNI 主持与种子状态";}
+            else{
+                // Native loading and rollback probing precede the network handshake.
+                // They must not spend the host's response timeout.
+                remote=new Peer(grant.ticket(),grant.port());peers.put(remote.ticket,remote);
+                if(closing)return;
+                lastTraffic=System.nanoTime();
+                control(remote,NetplayChunk.OPEN);phase="等待 JNI 主持与种子状态";
+            }
             while(!closing) {
                 if(!ReplayGuard.valid(replayEpoch)){discardSave=true;break;}
                 if(!activated){LockSupport.parkNanos(500_000L);continue;}
@@ -280,9 +322,8 @@ public final class JniNetplaySession implements AutoCloseable {
                 if(error()!=null)throw new IOException(error());
                 long now=System.nanoTime();
                 if(grant.host()) {
-                    confirm();prepareJoin();sendSeed();
-                    boolean waitingJoin=peers.values().stream().anyMatch(p->p.hello&&!p.active);
-                    if(joining==null&&!waitingJoin&&timeline.next()-confirmed<PREDICTION&&now>=nextPresent)hostFrame();
+                    confirm();prepareJoin();sendSeed();catchUpReplicas(now);
+                    if(timeline.next()-confirmed<PREDICTION&&now>=nextPresent)hostFrame();
                     handleCapture();
                     if(persistence!=null&&now>=nextSave){nextSave=now+TimeUnit.SECONDS.toNanos(30);saveNow();}
                 } else if(ready){
@@ -290,7 +331,9 @@ public final class JniNetplaySession implements AutoCloseable {
                     // Do not skip emulated frames or expand the authority window.
                     for(int n=0;n<4;n++) {
                         long before=timeline.next();
-                        if(System.nanoTime()<nextPresent&&lastHostNext-before<=4)break;
+                        boolean joiningPad=predictive(remote)&&remote.firstPad<0;
+                        long backlog=lastHostNext-before;
+                        if(!joiningPad&&System.nanoTime()<nextPresent&&(backlog<=4||smoothReplica(backlog)))break;
                         peerFrame();checkDigests();
                         if(timeline.next()==before)break;
                     }
@@ -368,19 +411,31 @@ public final class JniNetplaySession implements AutoCloseable {
             if(!identity.equals(hello.identity())){rejected(peer.port,NetplayPeerRejections.Code.IDENTITY);drop(peer,true);return;}
             peer.hello=true;return;
         }
-        if(message instanceof Ready value&&joining==peer&&peer.seed!=null&&peer.seedOffset==peer.seed.length&&value.frame()==peer.seedFrame) {
-            joining=null;peer.seed=null;peer.active=true;peer.deadline=Long.MAX_VALUE;peer.lastInput=System.nanoTime();
-            if(cabinet==null&&peer.port==1){if(remote!=null)throw new IllegalArgumentException("重复 2P 授权");remote=peer;futurePads.clear();lastP2=0;}
-            nextPresent=System.nanoTime();return;
+        if(message instanceof Ready value&&peer.seedSent&&!peer.active&&value.frame()==peer.seedFrame) {
+            if(predictive(peer)&&(remote!=null||pendingController!=peer))throw new IllegalArgumentException("重复 2P 授权");
+            peer.active=true;peer.catchUp=peer.seedFrame;peer.sendAt=0;
+            // A slow core can take longer than the prediction window to replay a large
+            // seed backlog. Verify its progress via the normal ordered digest round trip
+            // before requesting live input. Only this peer waits, with a bounded deadline.
+            if(predictive(peer)&&confirmed-peer.seedFrame>PREDICTION/2){
+                peer.joinProof=new Digest(confirmed,NetplaySaveState.hash(timeline.stateBefore(confirmed)));
+                peer.deadline=System.nanoTime()+TIMEOUT;
+            }else peer.deadline=Long.MAX_VALUE;
+            return;
         }
         if(message instanceof Pad value&&peer.active&&peer==remote&&peer.port==1) {
-            long frame=value.frame();if(frame!=(peer.lastPad>=0?peer.lastPad+1:peer.seedFrame)||frame>timeline.next()+PREDICTION)throw new IllegalArgumentException("2P 输入帧越界或重放");
+            long frame=value.frame();if(frame!=(peer.lastPad>=0?peer.lastPad+1:peer.firstPad)||frame>timeline.next()+PREDICTION)throw new IllegalArgumentException("2P 输入帧越界或重放");
             peer.lastPad=frame;peer.lastInput=System.nanoTime();
             if(frame<timeline.next()) {timeline.supply(frame,1,value.mask());lastP2=timeline.input(timeline.next()-1).p2();confirm();broadcastCommands();}
             else {if(futurePads.size()>=PREDICTION+1||futurePads.putIfAbsent(frame,value.mask())!=null)throw new IllegalArgumentException("2P 预输入超限");}
             return;
         }
         if(message instanceof Digest value&&peer.active) {
+            if(peer.joinProof!=null&&value.frame()==peer.joinProof.frame()){
+                if(peer.catchUp<value.frame()||value.frame()<=peer.lastDigest||!peer.joinProof.equals(value))
+                    throw new IllegalArgumentException("JNI Netplay 确认状态 CRC 不一致（追帧）");
+                peer.joinProof=null;peer.lastDigest=value.frame();peer.deadline=Long.MAX_VALUE;return;
+            }
             String expected=digests.get(value.frame());
             if(value.frame()<=peer.lastDigest||expected==null||!expected.equals(value.sha()))throw new IllegalArgumentException("JNI Netplay 确认状态 CRC 不一致，未继续覆盖存档");
             peer.lastDigest=value.frame();return;
@@ -403,13 +458,20 @@ public final class JniNetplaySession implements AutoCloseable {
             if(commands.confirmed()<confirmed||commands.next()<lastHostNext||commands.next()>timeline.next()+32)
                 throw new IllegalArgumentException("主持时间线倒退或超限：confirmed="+commands.confirmed()+"/"+confirmed
                         +" next="+commands.next()+" previous="+lastHostNext+" local="+timeline.next());
+            // The ordered stream contains a fully confirmed prefix. Its first prediction
+            // is unambiguous: no Pad is accepted before this controller owns the lane.
+            if(predictive(peer)&&peer.firstPad<0&&commands.confirmed()<commands.next()){
+                if(commands.confirmed()!=lastHostNext||commands.next()!=lastHostNext+1||commands.inputs().getLast().known()!=1)
+                    throw new IllegalArgumentException("2P 首帧授权异常");
+                peer.firstPad=commands.confirmed();
+            }
             var corrections=new ArrayList<Input>();
             for(var command:commands.inputs()) {
                 validateInput(command);
                 if(command.frame()<timeline.oldest())continue;
                 if(command.frame()<timeline.next()) {
                     var local=timeline.input(command.frame());
-                    if(cabinet==null&&grant.port()==1) {
+                    if(peer.firstPad>=0&&command.frame()>=peer.firstPad) {
                         if((command.known()&2)!=0&&local.p2()!=command.p2())throw new IllegalArgumentException("主持更改已提交的 2P 输入");
                         if((command.known()&2)==0)command=new Input(command.frame(),command.p1(),local.p2(),command.p3(),command.p4(),command.gun(),command.known()|2);
                     }
@@ -444,16 +506,16 @@ public final class JniNetplaySession implements AutoCloseable {
         }
         Integer received=futurePads.remove(timeline.next());int known=1;
         if(remote==null){lastP2=0;known=3;}else if(received!=null){lastP2=received;known=3;}
-        lastP1=input;
+        lastP1=padSamples.sample(System.nanoTime());
         publish(timeline.advance(lastP1,lastP2,known));confirm();broadcastCommands();pace();
     }
     private void peerFrame() {
         if(!reserveFrame())return;
         long frame=timeline.next();Input canonical=canonicalFuture.get(frame);
-        boolean remotePad=cabinet==null&&grant.port()==1;
+        boolean remotePad=remote.firstPad>=0&&frame>=remote.firstPad;
         if(!remotePad&&canonical==null||remotePad&&frame>=lastHostNext+2)return;
         canonicalFuture.remove(frame);
-        int a=canonical==null?lastP1:canonical.p1(),b=remotePad?input:canonical.p2();
+        int a=canonical==null?lastP1:canonical.p1(),b=remotePad?padSamples.sample(System.nanoTime()):canonical.p2();
         int known=canonical==null?0:canonical.known();
         if(remotePad){if(canonical!=null&&(known&2)!=0&&canonical.p2()!=b)throw new IllegalArgumentException("2P 提交前帧已被确认");known|=2;send(remote,new Pad(frame,b));}
         lastP1=a;lastP2=b;
@@ -477,35 +539,89 @@ public final class JniNetplaySession implements AutoCloseable {
             send(remote,new Digest(digest.getKey(),actual));
         }
     }
-    private void confirm() {while(confirmed<timeline.next()&&timeline.input(confirmed).known()==3)confirmed++;}
+    private void confirm() {
+        while(confirmed<timeline.next()){
+            Input frame=timeline.input(confirmed);
+            if(frame.known()!=3)break;
+            confirmedInputs[(int)(confirmed%JOIN_HISTORY)]=frame;
+            confirmed++;
+        }
+    }
     private void broadcastCommands() {
         if(timeline.next()==timeline.oldest())return;
         var commands=new Commands(confirmed,timeline.next(),timeline.inputs(timeline.oldest(),timeline.next()));
-        for(var p:peers.values())if(p.active)send(p,commands);
+        for(var p:peers.values())if(p.active&&p.catchUp<0)send(p,commands);
         // Confirmed state hashes are independent of video/audio. Retain bounded history for ACKs.
         long frame=confirmed-confirmed%60;
         if(frame>=timeline.oldest()&&frame>0&&!digests.containsKey(frame)) {
             String hash=NetplaySaveState.hash(timeline.stateBefore(frame));digests.put(frame,hash);
             while(digests.size()>64)digests.pollFirstEntry();
-            for(var p:peers.values())if(p.active&&p.seedFrame<frame)send(p,new Digest(frame,hash));
+            for(var p:peers.values())if(p.active&&p.catchUp<0&&p.seedFrame<frame)send(p,new Digest(frame,hash));
         }
     }
-    private void prepareJoin()throws IOException {
-        if(joining!=null||confirmed!=timeline.next())return;
-        for(var p:peers.values())if(p.hello&&!p.active) {
-            if(p.port==1&&remote!=null){drop(p,true);return;}
-            byte[] seed=NetplaySaveTransfer.pack(checkpointAt(confirmed));
-            if(seed.length>SEED_LIMIT)throw new IOException("FC JNI 种子状态超过 4 MiB");
+    private boolean predictive(Peer p){return cabinet==null&&p.port==1;}
+    private void prepareJoin() {
+        if(joining!=null)return;
+        for(var p:peers.values())if(p.hello&&!p.active&&!p.seedSent) {
+            if(predictive(p)){
+                if(remote!=null||pendingController!=null){drop(p,true);return;}
+                if(confirmed!=timeline.next())continue;
+            }
+            byte[] seed;
+            try{seed=NetplaySaveTransfer.pack(checkpointAt(confirmed));}
+            catch(IOException tooLarge){drop(p,true);return;}
+            if(seed.length>SEED_LIMIT){drop(p,true);return;}
+            if(predictive(p))pendingController=p;
             joining=p;p.seed=seed;p.seedFrame=confirmed;p.deadline=System.nanoTime()+TIMEOUT;
             send(p,new Seed(seed.length,confirmed,p.port));return;
         }
     }
     private void sendSeed() {
-        var p=joining;if(p==null||p.seedOffset==p.seed.length||System.nanoTime()<p.sendAt)return;
+        var p=joining;if(p==null||p.seedSent||System.nanoTime()<p.sendAt)return;
         int end=Math.min(p.seed.length,p.seedOffset+PART);
         send(p,new Part(p.seedOffset,Arrays.copyOfRange(p.seed,p.seedOffset,end)));
         p.seedOffset=end;p.sendAt=System.nanoTime()+25_000_000L; // <=640 kB/s, shares existing relay budget.
-        if(end==p.seed.length)send(p,new End());
+        if(end==p.seed.length){
+            send(p,new End());p.seedSent=true;p.seed=null;
+            joining=null; // A slow Ready must not block another seed transfer.
+        }
+    }
+    /** One bounded ordered prefix per ready replica. Digest boundaries are replayed after
+     * their inputs, before joining the live broadcast. The receiver drains at < 8 frames
+     * of lookahead, so 16 more fit inside the unchanged 32-frame authority window. */
+    private void catchUpReplicas(long now) {
+        for(var p:peers.values()){
+            if(p.catchUp<0||now<p.sendAt)continue;
+            long from=p.catchUp;
+            if(confirmed-from>JOIN_HISTORY){
+                rejected(p.port,NetplayPeerRejections.Code.PREPARATION_TIMEOUT);drop(p,true);return;
+            }
+            if(from<confirmed){
+                long until=confirmed;
+                if(p.joinProof!=null&&from<p.joinProof.frame())until=p.joinProof.frame();
+                int count=(int)Math.min(until-from,JOIN_BATCH);
+                var batch=new ArrayList<Input>(count);
+                for(int i=0;i<count;i++)batch.add(confirmedInputs[(int)((from+i)%JOIN_HISTORY)]);
+                long end=from+count;
+                send(p,new Commands(end,end,batch));
+                digests.subMap(from,false,end,true).forEach((f,hash)->send(p,new Digest(f,hash)));
+                if(p.joinProof!=null&&end==p.joinProof.frame()&&!digests.containsKey(end))send(p,p.joinProof);
+                p.catchUp=end;p.sendAt=now+8_000_000L;
+                if(end<confirmed)continue;
+            }
+            if(p.joinProof!=null)continue;
+            // In a predictive room the unconfirmed suffix can change. Send only its latest
+            // version and continue using the ordinary canonical correction path from here.
+            if(confirmed<timeline.next())
+                send(p,new Commands(confirmed,timeline.next(),timeline.inputs(confirmed,timeline.next())));
+            p.catchUp=-1;
+            if(predictive(p)){
+                // A single owner changes lanes between frames. The next hostFrame broadcasts
+                // this first unconfirmed frame; prior commands are immutable history.
+                p.firstPad=confirmed;p.lastInput=System.nanoTime();
+                pendingController=null;remote=p;futurePads.clear();lastP2=0;
+            }
+        }
     }
     private void expire() {
         long now=System.nanoTime();
@@ -515,6 +631,7 @@ public final class JniNetplaySession implements AutoCloseable {
     }
     private void drop(Peer peer,boolean notify) {
         peers.remove(peer.ticket);if(joining==peer)joining=null;
+        if(pendingController==peer)pendingController=null;
         if(grant.host()&&remote==peer) {
             // Disconnection finalizes only already simulated predictions; future input is neutral.
             for(long f=confirmed;f<timeline.next();f++)if((timeline.input(f).known()&2)==0)timeline.supply(f,1,timeline.input(f).p2());
@@ -533,7 +650,24 @@ public final class JniNetplaySession implements AutoCloseable {
         trim();
         return timeline.canAdvance();
     }
-    private void pace(){long now=System.nanoTime();long interval=(long)(1_000_000_000d/core.info().fps());nextPresent=Math.max(nextPresent+interval,now-interval);}
+    // Smooth short delivery bursts for cabinet replicas (including MD). Never delay a
+    // first frame just to build up a buffer. For long gaps use the original bounded fast path
+    // until the ordered queue is small again; never synthesize an input or a picture.
+    private boolean smoothReplica(long backlog){
+        return cabinet!=null&&!grant.host()&&backlog<=10&&events.size()<=5;
+    }
+    static long replicaDue(long now,long previous,long interval,long remaining){
+        long step=remaining>=5?interval*3/4:interval;
+        return Math.clamp(previous+step,now,now+step);
+    }
+    private void pace(){
+        long now=System.nanoTime();long interval=(long)(1_000_000_000d/core.info().fps());
+        if(smoothReplica(lastHostNext-timeline.next()+1)){
+            nextPresent=replicaDue(now,nextPresent,interval,lastHostNext-timeline.next());return;
+        }
+        // A burst of early catch-up frames must not buy a matching pause in the future.
+        nextPresent=Math.clamp(nextPresent+interval,now-interval,now+interval);
+    }
     private void publish(LibretroProcess.Output output) {
         int width=output.info().width(),height=output.info().height();
         if(output.rgba().length!=width*height*4||generic==null&&(width!=256||height!=240))throw new IllegalStateException("JNI 画面大小异常");

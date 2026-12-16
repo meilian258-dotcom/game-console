@@ -25,6 +25,7 @@ final class FcHomeWatchDisplay implements WatchClient.DisplayAdapter {
     static final ResourceLocation PROVIDER = ResourceLocation.fromNamespaceAndPath("piq_fc_arcade", "home_player");
     static void register() {
         WatchClient.registerDisplay(PROVIDER, new FcHomeWatchDisplay());
+        WatchClient.registerDisplay(ServerArcadeSessions.HOSTED_WATCH_PROVIDER, new FcHomeWatchDisplay());
         WatchClient.registerHost(PROVIDER, ClientArcadeEvents::playerMediaDemand);
         WatchClient.registerDisplay(ServerArcadeSessions.JNI_WATCH_PROVIDER,new FcHomeWatchDisplay());
         WatchClient.registerDisplay(ServerArcadeSessions.RETROARCH_WATCH_PROVIDER,new FcHomeWatchDisplay());
@@ -54,7 +55,7 @@ final class FcHomeWatchDisplay implements WatchClient.DisplayAdapter {
     }
     @Override public boolean valid(WatchDescriptor d) {
         var level = Minecraft.getInstance().level;
-        if (level == null || !(PROVIDER.equals(d.provider())||ServerArcadeSessions.JNI_WATCH_PROVIDER.equals(d.provider())||ServerArcadeSessions.RETROARCH_WATCH_PROVIDER.equals(d.provider())) || !level.dimension().location().equals(d.dimension())
+        if (level == null || !(PROVIDER.equals(d.provider())||ServerArcadeSessions.HOSTED_WATCH_PROVIDER.equals(d.provider())||ServerArcadeSessions.JNI_WATCH_PROVIDER.equals(d.provider())||ServerArcadeSessions.RETROARCH_WATCH_PROVIDER.equals(d.provider())) || !level.dimension().location().equals(d.dimension())
                 || d.link() == null || d.screens().size() != 1) return false;
         var screen = d.screens().getFirst();
         if (!level.hasChunkAt(d.origin().pos()) || !level.hasChunkAt(screen.pos())) return false;

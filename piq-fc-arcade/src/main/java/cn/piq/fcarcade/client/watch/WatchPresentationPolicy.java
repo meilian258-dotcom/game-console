@@ -20,6 +20,10 @@ final class WatchPresentationPolicy {
         return Math.max(0,Math.min(4,Math.max(heldByLiveWatches,
                 freeNative+heldByLiveWatches-unreservedClosingClaims-pendingControlClaims)));
     }
+    // Leave one physical slot for taking control, even when all four slots are idle.
+    static int observerCapacity(int free,int held,int closing,int pending){
+        return Math.min(3,capacity(free,held,closing,pending));
+    }
     static int pendingControls(Collection<IntSupplier> queries){
         int count=0;
         for(var query:queries)try{count+=Math.max(0,Math.min(4,query.getAsInt()));}

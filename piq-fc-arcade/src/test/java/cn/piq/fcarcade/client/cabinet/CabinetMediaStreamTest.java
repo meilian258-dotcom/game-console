@@ -25,6 +25,26 @@ class CabinetMediaStreamTest {
             assertEquals(input.pcm48k().length,pcm.size());for(int i=0;i<pcm.size();i++)assertEquals(input.pcm48k()[i],pcm.get(i));
         }
     }
+    @Test void fragmentedBurstKeepsNewestVideoAndAudioWithoutDisconnecting()throws Exception{
+        var encoded=CabinetMediaCodec.encodeVideo(frame());assertNotNull(encoded);
+        assertTrue(parts(0,encoded).size()>1);
+        try(var receiver=new CabinetMediaStream(ROOM,HOST,false)){
+            for(int seq=0;seq<40;seq++){
+                for(var part:parts(seq,encoded))receiver.accept(part);
+                receiver.accept(new CabinetMediaPacket(ROOM,HOST,2400L*seq,1,0,1,0,0,1,0,9600,new byte[9600]));
+            }
+            var endFrame=CabinetMediaCodec.encodeVideo(new RetroFrame(320,224,new int[320*224],4F/3F,0,new short[0]));
+            for(var part:parts(40,endFrame))receiver.accept(part);
+            long end=System.nanoTime()+3_000_000_000L;
+            RetroFrame video=null;
+            while(System.nanoTime()<end&&receiver.error()==null){
+                video=receiver.pollVideo();if(video!=null&&video.rotation()==0)break;
+                Thread.sleep(5);
+            }
+            assertNull(receiver.error());assertNotNull(video);assertEquals(0,video.rotation());
+            assertNotNull(receiver.pollAudio());
+        }
+    }
     @Test void videoCanBeDroppedWithoutDiscardingPcm()throws Exception{
         try(var stream=new CabinetMediaStream(ROOM,HOST,true)){
             stream.sending(true);RetroFrame f=frame();for(int i=0;i<4;i++)stream.offer(f);

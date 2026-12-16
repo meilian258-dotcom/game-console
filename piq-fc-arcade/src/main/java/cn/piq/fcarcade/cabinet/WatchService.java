@@ -34,7 +34,7 @@ public final class WatchService {
     }
     private static final class Live {
         final WatchSource source;final WatchProvider provider;final Connection hostConnection;
-        final CabinetRoomMedia ingress=new CabinetRoomMedia();int watchers=-1,cursor;long demandRevision,nextDemand;
+        final CabinetRoomMedia ingress=new CabinetRoomMedia();final WatchBudget.Rotation rotation=new WatchBudget.Rotation();int watchers=-1;long demandRevision,nextDemand;
         Live(WatchSource source,WatchProvider provider,Connection connection){this.source=source;this.provider=provider;hostConnection=connection;}
         WatchLedger.Source key(){return new WatchLedger.Source(source.descriptor().source(),source.descriptor().hostLease());}
     }
@@ -115,7 +115,7 @@ public final class WatchService {
                                      List<CabinetMediaPacket> batch,WatchBudget budget,long now){
         int recipients=controlRecipients(server,provider,source);if(recipients==0)return false;
         var descriptor=source.descriptor();int bytes=batchBytes(descriptor.source(),descriptor.hostLease(),batch);
-        if(bytes==0||!budget.tryReserve(descriptor.source(),now,bytes*recipients))return false;
+        if(bytes==0||!budget.tryReserveMedia(descriptor.source(),now,bytes*recipients,batch.getFirst().kind()==1,true))return false;
         try{provider.relayControls(server,source,List.copyOf(batch));return true;}
         catch(RuntimeException|LinkageError failure){return false;} // Keep the real/uncertain egress charge.
     }
@@ -126,7 +126,8 @@ public final class WatchService {
         if(!validSource(server,live)){drop(server,state,live,"画面来源已结束");return;}
         int bytes=batchBytes(source,hostLease,batch);if(bytes==0)return;long now=now(server);
         var viewers=state.ledger.all().stream().filter(l->l.source().equals(live.key())).toList();if(viewers.isEmpty())return;
-        int start=Math.floorMod(live.cursor++,viewers.size());
+        boolean audio=batch.getFirst().kind()==1;
+        int start=live.rotation.start(audio,viewers.size());
         for(int offset=0;offset<viewers.size();offset++){
             var lease=viewers.get((start+offset)%viewers.size());var viewer=server.getPlayerList().getPlayer(lease.player());
             if(WatchNetplay.contains(server,lease.token()))continue;
@@ -136,7 +137,10 @@ public final class WatchService {
             }
             // Charge each recipient copy including headers, atomically at whole-frame granularity.
             // Failed physical writes conservatively remain charged; never refund/retry into an unbounded queue.
-            if(state.budget.tryReserve(source,now,bytes))CabinetMediaSender.watchClientbound(viewer.connection.getConnection(),lease.token(),batch);
+            if(state.budget.tryReserveMedia(source,now,bytes,audio)){
+                live.rotation.advance(audio,(start+offset+1)%viewers.size());
+                CabinetMediaSender.watchClientbound(viewer.connection.getConnection(),lease.token(),batch);
+            }
         }
         demands(server,state,now);
     }
@@ -268,7 +272,9 @@ public final class WatchService {
     private static void demands(MinecraftServer server,State state,long now){
         for(var live:state.sources.values()){
             int observers=(int)state.ledger.all().stream().filter(l->l.source().equals(live.key())&&!WatchNetplay.contains(server,l.token())).count();
-            int count=mediaRecipients(observers,controlRecipients(server,live.provider,live.source));boolean changed=count!=live.watchers;
+            int controls=controlRecipients(server,live.provider,live.source);
+            state.budget.audience(live.source.descriptor().source(),observers+controls);
+            int count=mediaRecipients(observers,controls);boolean changed=count!=live.watchers;
             if(changed){live.watchers=count;live.demandRevision=++state.demandRevision;}
             if(changed||now>=live.nextDemand){live.nextDemand=now+40;var host=server.getPlayerList().getPlayer(live.source.hostPlayer());
                 if(host!=null&&host.connection.getConnection()==live.hostConnection)send(host,new WatchNetwork.HostDemand(live.demandRevision,live.source.descriptor(),count));}
