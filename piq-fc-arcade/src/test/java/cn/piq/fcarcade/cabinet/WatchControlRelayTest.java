@@ -144,7 +144,8 @@ class WatchControlRelayTest {
         String genericRelay=source.substring(source.indexOf("public static void relay("),source.indexOf("private static int batchBytes("));
         assertFalse(genericRelay.contains("relayControls"));assertFalse(genericRelay.contains("relayControlBatch"));
         assertTrue(source.contains("if(provider.isParticipant(server,player.getUUID()))return false"));
-        assertTrue(source.contains("if(state.budget.tryReserve(source,now,bytes))CabinetMediaSender.watchClientbound"));
+        int charge=genericRelay.indexOf("if(state.budget.tryReserveMedia(source,now,bytes,audio))");
+        assertTrue(charge>=0&&charge<genericRelay.indexOf("CabinetMediaSender.watchClientbound"));
         String watchClient=Files.readString(Path.of("src/main/java/cn/piq/fcarcade/client/watch/WatchClient.java"));
         assertTrue(watchClient.contains("InputOwnership.occupied()||ClientArcadeEvents.isControlling()"));
         assertTrue(watchClient.contains("r.grant!=null?adapter.blocksNetplay(d):adapter.isParticipant(d)"));

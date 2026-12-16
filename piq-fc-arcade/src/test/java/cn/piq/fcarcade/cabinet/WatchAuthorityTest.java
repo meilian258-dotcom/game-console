@@ -121,6 +121,61 @@ class WatchAuthorityTest {
         assertThrows(IllegalArgumentException.class,()->new WatchLedger().select(id(1),new Object(),candidates,true,0));
         assertThrows(NullPointerException.class,()->new WatchLedger.Source(id(1),null));
     }
+    @Test void fullMediaAudienceReservesPcmAndRotatesPicturesUnderTheRollingCap(){
+        for(int viewers:new int[]{4,8}){
+            var budget=new WatchBudget();var rotation=new WatchBudget.Rotation();
+            budget.audience(id(1),viewers);
+            var perViewer=new int[viewers];var window=new int[20];
+            for(int tick=0;tick<200;tick++){
+                window[tick%20]=0;
+                for(boolean audio:new boolean[]{false,true}){
+                    int amount=(audio?9600:12*1024)+256;
+                    int start=rotation.start(audio,viewers);
+                    for(int offset=0;offset<viewers;offset++){
+                        int viewer=(start+offset)%viewers;
+                        boolean admitted=budget.tryReserveMedia(id(1),tick,amount,audio);
+                        if(audio)assertTrue(admitted);
+                        if(!admitted)continue;
+                        window[tick%20]+=amount;
+                        if(!audio)perViewer[viewer]++;
+                        rotation.advance(audio,(viewer+1)%viewers);
+                    }
+                }
+                assertTrue(Arrays.stream(window).sum()<=WatchBudget.SOURCE_BYTES);
+            }
+            int min=Arrays.stream(perViewer).min().orElseThrow();
+            assertTrue(min>0);assertTrue(Arrays.stream(perViewer).max().orElseThrow()-min<=1);
+            if(viewers==4)assertEquals(200,min);
+        }
+    }
+    @Test void dualControlBatchAndSmallerObserverCopiesBothMakeProgress(){
+        var budget=new WatchBudget();budget.audience(id(1),8);
+        int control=0,observer=0;
+        for(int now=0;now<200;now++){
+            assertTrue(budget.tryReserveMedia(id(1),now,2*(9600+256),true,true));
+            for(int i=0;i<6;i++)assertTrue(budget.tryReserveMedia(id(1),now,9600+256,true));
+            if(budget.tryReserveMedia(id(1),now,2*101888,false,true))control++;
+            for(int i=0;i<6;i++)if(budget.tryReserveMedia(id(1),now,101888,false))observer++;
+        }
+        assertTrue(control>0);assertTrue(observer>=6);
+    }
+    @Test void globalPressureDoesNotStarveLaterSources(){
+        var budget=new WatchBudget();int[] sent=new int[5];
+        for(int i=0;i<5;i++)budget.audience(id(i),8);
+        for(int now=0;now<200;now++)for(int i=0;i<5;i++)for(int j=0;j<8;j++){
+            assertTrue(budget.tryReserveMedia(id(i),now,9600+256,true));
+            if(budget.tryReserveMedia(id(i),now,12288+256,false))sent[i]++;
+        }
+        for(int frames:sent)assertTrue(frames>=8);
+    }
+    @Test void rotationDoesNotTieAudioRecipientsToEvenOddBatchOrder(){
+        var rotation=new WatchBudget.Rotation();
+        for(int tick=0;tick<32;tick++){
+            int start=rotation.start(true,8);assertEquals(tick%8,start);
+            rotation.advance(true,(start+1)%8);
+            rotation.advance(false,(rotation.start(false,8)+3)%8);
+        }
+    }
     @Test void budgetChargesWholeRecipientFramesAndNeverPartiallyConsumesFailedAttempt() {
         var budget=new WatchBudget(); int cap=WatchBudget.SOURCE_BYTES;
         assertTrue(budget.tryReserve(id(1),0,cap-1024));

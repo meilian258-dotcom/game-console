@@ -142,7 +142,7 @@ public final class ServerArcadeSessions {
         NeoForge.EVENT_BUS.addListener(ServerArcadeSessions::onServerStopped);
         NeoForge.EVENT_BUS.addListener(ServerArcadeSessions::onRegisterCommands);
     }
-    private static final net.minecraft.resources.ResourceLocation HOSTED_WATCH_PROVIDER=net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("piq_fc_arcade","home_server");
+    public static final net.minecraft.resources.ResourceLocation HOSTED_WATCH_PROVIDER=net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("piq_fc_arcade","home_server");
     private static final net.minecraft.resources.ResourceLocation PLAYER_WATCH_PROVIDER=net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("piq_fc_arcade","home_player");
     public static final ResourceLocation JNI_WATCH_PROVIDER=ResourceLocation.fromNamespaceAndPath("piq_fc_arcade","home_jni_netplay");
     public static final ResourceLocation RETROARCH_WATCH_PROVIDER=ResourceLocation.fromNamespaceAndPath("piq_fc_arcade","home_retroarch_netplay");

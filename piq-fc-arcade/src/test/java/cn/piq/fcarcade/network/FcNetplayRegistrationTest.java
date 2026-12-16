@@ -31,7 +31,7 @@ class FcNetplayRegistrationTest {
         var old=new HashMap<ResourceLocation,PayloadRegistration<?>>();for(var id:ids)old.put(id,play.remove(id));int size=play.size();
         try {
             NetplayNetwork.register(new RegisterPayloadHandlersEvent());assertEquals(size+3,play.size());
-            for(var id:ids){assertEquals("netplay-6",play.get(id).version());assertFalse(play.get(id).optional());}
+            for(var id:ids){assertEquals("netplay-7",play.get(id).version());assertFalse(play.get(id).optional());}
             assertEquals(PacketFlow.CLIENTBOUND,play.get(ids.get(0)).flow().orElseThrow());
             assertEquals(PacketFlow.CLIENTBOUND,play.get(ids.get(1)).flow().orElseThrow());
             assertTrue(play.get(ids.get(2)).flow().isEmpty());

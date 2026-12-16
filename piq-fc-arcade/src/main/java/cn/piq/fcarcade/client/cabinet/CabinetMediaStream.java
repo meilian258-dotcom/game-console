@@ -53,10 +53,30 @@ final class CabinetMediaStream implements AutoCloseable {
     }
     void sending(boolean enabled){sending=enabled;if(!enabled){latest.set(null);pcm.clear();outbound.clear();}}
     void offer(RetroFrame frame){if(!closed&&sender&&sending){offered.incrementAndGet();if(latest.getAndSet(frame)!=null)dropped.incrementAndGet();pcm.offer(frame.pcm48k());}}
-    void accept(CabinetMediaPacket part){
+    synchronized void accept(CabinetMediaPacket part){
         if(closed||sender||!room.equals(part.room())||!host.equals(part.hostMember()))return;
-        if(!inbound.offer(part)){error="街机音画接收过慢，请重新加入";return;}
-        lastReceived=System.nanoTime();
+        if(!inbound.offer(part)){
+            // Never punch a hole in a frame. Remove every queued fragment of one older
+            // frame. The worker can finish its prefix or reset on the next index zero.
+            var stale=inbound.stream().filter(p->p.kind()==0&&p.index()==p.count()-1)
+                    .findFirst().orElse(null);
+            if(stale!=null)inbound.removeIf(p->p.kind()==0&&p.sequence()==stale.sequence());
+            else {
+                // A legal video occupies at most six slots. A PCM backlog can evict
+                // one whole audio block; 32 fragments of one sequence are malformed.
+                var pcm=inbound.stream().filter(p->p.kind()==1).findFirst().orElse(null);
+                if(pcm!=null)inbound.remove(pcm);
+            }
+            dropped.incrementAndGet();
+            if(!inbound.offer(part)){error="街机音画分片异常，请重新加入";return;}
+        }
+        lastReceived=System.nanoTime();notifyAll();
+    }
+    // Pair dequeue with sequence eviction under one lock; a concurrent poll midway
+    // through removeIf could otherwise hand the assembler a non-contiguous suffix.
+    private synchronized CabinetMediaPacket pollInbound()throws InterruptedException{
+        if(inbound.isEmpty()&&!closed)wait(100);
+        return inbound.poll();
     }
     List<CabinetMediaPacket> pollOutbound(){return outbound.poll();}
     RetroFrame pollVideo(){var frame=received.getAndSet(null);if(frame!=null)displayed.incrementAndGet();return frame;}
@@ -65,13 +85,13 @@ final class CabinetMediaStream implements AutoCloseable {
         String.format(java.util.Locale.ROOT,"发送：目标 %d 帧 · 取帧 %.1f / 编码 %.1f 帧每秒",targetFps,offered.get()/seconds,encodedCount.get()/seconds),
         String.format(java.util.Locale.ROOT,"队列接纳 %.1f 帧/秒 · %.0f KiB/秒 · 编码 %.1f ms",accepted.get()/seconds,sentBytes.get()/seconds/1024,lastEncodeMs),
         "待发 "+outbound.size()+" / 8 · 合帧/丢帧 "+dropped.get()+" · 网络拒收 "+rejected.get()):List.of(
-        String.format(java.util.Locale.ROOT,"接收：显示取帧 %.1f 帧/秒 · 接收队列 %d / 32",displayed.get()/seconds,inbound.size()));}
+        String.format(java.util.Locale.ROOT,"接收：显示取帧 %.1f 帧/秒 · 接收队列 %d / 32 · 丢帧 %d",displayed.get()/seconds,inbound.size(),dropped.get()));}
     short[] pollAudio(){return audio.poll();}
     String error(){long now=System.nanoTime();if(!sender&&(!receivedVideo?now-began>startupGrace:now-lastReceived>15_000_000_000L||now-lastVideo>15_000_000_000L))return "街机画面来源超时，已退出席位";return error;}
     private void run(){
         try{while(!closed){
             if(sender){encode(System.nanoTime());TimeUnit.MILLISECONDS.sleep(5);}
-            else{CabinetMediaPacket p=inbound.poll(100,TimeUnit.MILLISECONDS);if(p!=null)decode(p);}
+            else{CabinetMediaPacket p=pollInbound();if(p!=null)decode(p);}
         }}catch(InterruptedException ignored){Thread.currentThread().interrupt();}
         catch(Exception|LinkageError failure){if(!closed)error="街机音画处理失败："+failure.getClass().getSimpleName();}
     }

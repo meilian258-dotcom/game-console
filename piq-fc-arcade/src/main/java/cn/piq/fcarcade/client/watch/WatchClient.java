@@ -368,7 +368,7 @@ public final class WatchClient implements WatchNetwork.ClientSink {
         int held=0,closingUnreserved=0;
         for(var r:RECEIVERS.values())if(r.nativeClaim()&&r.netplay!=null&&r.netplay.nativeSlotHeld())held++;
         for(var r:CLOSING)if(r.nativeClaim()&&(r.netplay==null||!r.netplay.nativeSlotHeld()))closingUnreserved++;
-        return WatchPresentationPolicy.capacity(free,held,closingUnreserved,pendingControls());
+        return WatchPresentationPolicy.observerCapacity(free,held,closingUnreserved,pendingControls());
     }
     @SubscribeEvent public static void tick(ClientTickEvent.Post event){
         if(REPLAY_RETIREMENT.block(WatchClient::retireForReplay))return;

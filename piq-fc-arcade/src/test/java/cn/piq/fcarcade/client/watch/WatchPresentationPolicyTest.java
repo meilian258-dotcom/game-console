@@ -5,6 +5,13 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class WatchPresentationPolicyTest {
+    @Test void passiveSubscriptionsLeaveOneSlotAndCountUnreleasedClaims(){
+        for(int held=0;held<=3;held++)
+            assertEquals(3,WatchPresentationPolicy.observerCapacity(4-held,held,0,0));
+        assertEquals(2,WatchPresentationPolicy.observerCapacity(3,1,1,1));
+        assertEquals(0,WatchPresentationPolicy.observerCapacity(0,0,0,0));
+        assertEquals(1,WatchPresentationPolicy.observerCapacity(0,1,1,2));
+    }
     @Test void fourObserversKeepStableTotalCapacityAsTheyReserveSlots(){
         for(int held=0;held<=4;held++)assertEquals(4,WatchPresentationPolicy.capacity(4-held,held,0));
     }

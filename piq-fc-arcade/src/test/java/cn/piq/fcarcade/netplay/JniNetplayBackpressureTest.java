@@ -55,6 +55,8 @@ class JniNetplayBackpressureTest {
             var peerType=Class.forName(JniNetplaySession.class.getName()+"$Peer");
             var constructor=peerType.getDeclaredConstructor(UUID.class,int.class);constructor.setAccessible(true);
             remote=constructor.newInstance(UUID.randomUUID(),1);set(session,"remote",remote);
+            // Model an already authorized live controller, past confirmed seed replay.
+            if(!gun&&cabinet==null)set(remote,"firstPad",80L);
             canonical=(NavigableMap<Long,Input>)get(session,"canonicalFuture");
             future=(NavigableMap<Long,Integer>)get(session,"futurePads");
             pending=(NavigableMap<Long,String>)get(session,"pendingDigests");
@@ -68,6 +70,37 @@ class JniNetplayBackpressureTest {
         List<Pad> pads(){return sent.stream().filter(Pad.class::isInstance).map(Pad.class::cast).toList();}
     }
 
+    @Test void slowLocalPreparationDoesNotSpendTheNetworkTimeout()throws Exception {
+        var opened=new CountDownLatch(1);
+        var session=new JniNetplaySession(new NetplayProcess.Grant(760,UUID.randomUUID(),false,false,-1),
+                ()->new byte[16],packet->{if(packet.kind()==NetplayChunk.OPEN)opened.countDown();},JniNetplaySessionTest.Core::new);
+        set(session,"lastTraffic",System.nanoTime()-TimeUnit.SECONDS.toNanos(45));
+        try{
+            long before=System.nanoTime();session.start();
+            assertTrue(opened.await(5,TimeUnit.SECONDS),session.diagnostic());
+            assertTrue((long)get(session,"lastTraffic")>=before);
+            assertNull(session.error());
+        }finally{session.close();session.terminated().get(5,TimeUnit.SECONDS);}
+    }
+    @Test void cancellingDuringCoreLoadDoesNotSendALateOpen()throws Exception {
+        var loading=new CountDownLatch(1);var release=new CountDownLatch(1);
+        var opens=new AtomicInteger();
+        var core=new JniNetplaySessionTest.Core(){
+            @Override public LibretroProcess.Info load(byte[] bytes){
+                var info=super.load(bytes);loading.countDown();
+                try{release.await(5,TimeUnit.SECONDS);}
+                catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+                return info;
+            }
+        };
+        var session=new JniNetplaySession(new NetplayProcess.Grant(760,UUID.randomUUID(),false,false,-1),
+                ()->new byte[16],packet->{if(packet.kind()==NetplayChunk.OPEN)opens.incrementAndGet();},()->core);
+        try{
+            session.start();assertTrue(loading.await(5,TimeUnit.SECONDS));
+            assertTrue(session.status().contains("加载本机核心"),session.status());
+        }finally{session.close();release.countDown();session.terminated().get(5,TimeUnit.SECONDS);}
+        assertEquals(0,opens.get());assertTrue(core.closed);assertTrue(core.applied.isEmpty());
+    }
     @Test void fourFrameCatchUpReclaimsOnlyConfirmedHistoryBeforeThirdPad()throws Exception {
         var f=new Fixture(false,30); // oldest=80, next=110, two free slots.
         f.confirmed(102);f.hostNext(114); // Valid Commands: next-confirmed=12.
